@@ -12,7 +12,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from . import __version__, hooks
+from . import __version__, hooks, standards
 from .config import Config, ConfigError, load_config
 from .filters import SkippedFile, collect_ignores, detect_generated, scan_secrets, select_files
 from .gitio import ChangedFile, GitError, parse_diff, repo_root, staged_contents, staged_diff
@@ -76,6 +76,18 @@ def build_parser() -> argparse.ArgumentParser:
     uninstall_parser = subparsers.add_parser("uninstall", help="卸载 pre-commit hook")
     uninstall_parser.set_defaults(func=cmd_uninstall)
 
+    rules_parser = subparsers.add_parser("rules", help="查看或配置规范仓库")
+    rules_parser.set_defaults(func=cmd_rules)
+    rules_sub = rules_parser.add_subparsers(dest="rules_command")
+
+    setup_parser = rules_sub.add_parser("setup", help="配置规范仓库（本地路径或 https 地址）")
+    setup_parser.add_argument("target", nargs="?", help="本地仓库路径或 https 地址")
+    setup_parser.add_argument("--clear", action="store_true", help="清除已配置的规范仓库")
+    setup_parser.set_defaults(func=cmd_rules_setup)
+
+    sync_parser = rules_sub.add_parser("sync", help="手动更新本地规范规则")
+    sync_parser.set_defaults(func=cmd_rules_sync)
+
     version_parser = subparsers.add_parser("version", help="显示版本")
     version_parser.set_defaults(func=cmd_version)
 
@@ -124,12 +136,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     except ConventionsUnavailable as exc:
         return _handle_missing_conventions(exc, cfg)
     if not conventions:
-        print("[ai-review] 未找到规范文件，跳过审查。请在仓库根目录创建 .ai-review/rules.md（写法见 README）")
+        print("⚠ 未加载到任何规范，本次没有做审查。")
+        print("  配置规范仓库：aicr rules setup <本地路径或 https 地址>")
+        print("  临时跳过请设置 GIT_REVIEW_SKIP=1")
         return 0
 
     batches = _split_batches(candidates, cfg)
     if args.dry_run:
-        _print_dry_run(candidates, batches, conventions, budget_notices)
+        _print_dry_run(candidates, batches, conventions, budget_notices + conventions.notices)
         return 0
 
     try:
@@ -155,7 +169,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     root = repo_root(Path.cwd())
     path = hooks.install(root, sys.executable)
     print(f"[ai-review] 已安装 pre-commit hook: {path}")
-    print("[ai-review] 下一步：在仓库根目录创建 .ai-review/rules.md 写编码规范；可用 GIT_REVIEW_SKIP=1 临时跳过")
+    print("[ai-review] 下一步：执行 aicr rules setup <本地路径或 https 地址> 配置规范仓库；可用 GIT_REVIEW_SKIP=1 临时跳过")
     return 0
 
 
@@ -166,6 +180,79 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         print(f"[ai-review] 已卸载，并还原原有 hook: {restored}")
     else:
         print("[ai-review] 已卸载 pre-commit hook")
+    return 0
+
+
+def cmd_rules(args: argparse.Namespace) -> int:
+    target = standards.read_target()
+    if not target:
+        print("未配置规范仓库。执行：aicr rules setup <本地路径或 https 地址>")
+        return 1
+
+    try:
+        info, _ = standards.load(target)
+    except standards.StandardsError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+
+    kind = "远程" if info.kind == "remote" else "本地"
+    print(f"规范仓库: {info.path}（{kind}）")
+    if info.sha:
+        state = "有未提交改动" if info.dirty else "干净"
+        print(f"当前提交: {info.sha}  工作区: {state}")
+    else:
+        print("提示: 该目录不是 git 仓库，aicr rules sync 不可用")
+    print("规则文件: " + ", ".join(info.files))
+    print(f"规则数量: {info.rule_count} 条")
+    return 0
+
+
+def cmd_rules_setup(args: argparse.Namespace) -> int:
+    if args.clear:
+        removed = standards.clear_target()
+        print("已清除规范仓库配置" if removed else "当前没有配置规范仓库")
+        return 0
+
+    if not args.target:
+        print("用法: aicr rules setup <本地路径或 https 地址>", file=sys.stderr)
+        return 1
+
+    try:
+        info, _ = standards.setup(args.target)
+    except standards.StandardsError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+
+    print(f"已配置规范仓库: {info.path}")
+    print("规则文件: " + ", ".join(info.files))
+    print(f"规则数量: {info.rule_count} 条")
+    if not info.sha:
+        print("提示: 该目录不是 git 仓库，aicr rules sync 不可用")
+    print("规则更新请执行: aicr rules sync（提交时不会联网）")
+    return 0
+
+
+def cmd_rules_sync(args: argparse.Namespace) -> int:
+    target = standards.read_target()
+    if not target:
+        print("未配置规范仓库。执行：aicr rules setup <本地路径或 https 地址>", file=sys.stderr)
+        return 1
+
+    try:
+        result = standards.sync(target)
+    except standards.StandardsError as exc:
+        print(f"✗ 同步失败: {exc}", file=sys.stderr)
+        return 1
+
+    if result.before_sha and result.before_sha == result.after_sha and not result.changed_files:
+        print(f"已是最新: {result.after_sha}（{result.after_rules} 条规则）")
+        return 0
+
+    before = result.before_sha or "(首次克隆)"
+    print(f"已更新: {before} → {result.after_sha or '未知'}")
+    if result.changed_files:
+        print("变更文件: " + ", ".join(result.changed_files))
+    print(f"规则数量: {result.before_rules} → {result.after_rules}")
     return 0
 
 

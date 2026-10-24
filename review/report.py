@@ -217,8 +217,11 @@ def _render_finding(
 
 def _describe_meta(meta: RenderMeta) -> str:
     if meta.conventions.docs:
-        names = ", ".join(doc.name for doc in meta.conventions.docs)
-        text = f"规范: {names} @{meta.conventions.fingerprint}"
+        names = ", ".join(doc.name for doc in meta.conventions.docs[:4])
+        if len(meta.conventions.docs) > 4:
+            names += f" 等 {len(meta.conventions.docs)} 份"
+        prefix = f"{meta.conventions.standards_label} · " if meta.conventions.standards_label else ""
+        text = f"规范: {prefix}{names} @{meta.conventions.fingerprint}"
     else:
         text = "规范: 未加载"
     text += f" · 模型: {meta.model}"

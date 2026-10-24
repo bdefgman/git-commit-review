@@ -15,4 +15,4 @@
 # 排除不想审的目录（默认已排除 target/build/node_modules/generated 等）
 # exclude = ["**/target/**", "**/generated/**"]
 
-# 其余配置项都有合理默认值，等真的需要时再看 README 末尾的完整表格
+# 其余配置项都有合理默认值，需要调整时再看 README 的「可选配置」。

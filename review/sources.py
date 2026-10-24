@@ -1,16 +1,16 @@
-"""规范来源加载：v1 支持仓库内本地文件，GitLab 源留待下一版接入。"""
+"""规范来源加载：规范仓库（standards）+ 仓库内补充文件。"""
 
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from . import standards
 from .config import Config
+from .standards import RULE_ID_RE
 
-RULE_ID_RE = re.compile(r"<!--\s*rule:\s*([A-Za-z0-9_\-\.]+)\s*-->")
 DEFAULT_RULES_PATH = ".ai-review/rules.md"
 
 
@@ -27,6 +27,7 @@ class SourceDoc:
     uri: str
     name: str
     text: str
+    origin: str = "local"
     rule_ids: Set[str] = field(default_factory=set)
 
 
@@ -38,6 +39,7 @@ class ConventionSet:
     rule_sources: Dict[str, str] = field(default_factory=dict)
     fingerprint: str = ""
     notices: List[str] = field(default_factory=list)
+    standards_label: str = ""
 
     def __bool__(self) -> bool:
         return bool(self.text.strip())
@@ -45,7 +47,24 @@ class ConventionSet:
 
 def load_conventions(repo_root: Path, cfg: Config, extensions: Set[str]) -> ConventionSet:
     problems: List[str] = []
+    notices: List[str] = []
     docs: List[SourceDoc] = []
+    standards_label = ""
+
+    target = standards.read_target()
+    if target:
+        try:
+            info, files = standards.load(target)
+        except standards.StandardsError as exc:
+            notices.append(f"规范仓库不可用：{exc}")
+        else:
+            standards_label = info.label
+            for path in files:
+                doc = _make_doc(path, info.target, _relative(info.path, path), extensions, "standards")
+                if doc is not None:
+                    docs.append(doc)
+    else:
+        notices.append("未配置规范仓库，执行 aicr rules setup <本地路径或 https 地址> 后生效")
 
     for uri in _resolve_sources(repo_root, cfg):
         try:
@@ -62,12 +81,13 @@ def load_conventions(repo_root: Path, cfg: Config, extensions: Set[str]) -> Conv
     if not docs and problems:
         raise ConventionsUnavailable(problems)
 
-    docs, notices = _trim_by_budget(docs, cfg.conventions.max_tokens)
-    return _build(docs, notices)
+    docs, budget_notices = _trim_by_budget(docs, cfg.conventions.max_tokens)
+    notices.extend(budget_notices)
+    return _build(docs, notices, standards_label)
 
 
 def _resolve_sources(repo_root: Path, cfg: Config) -> List[str]:
-    """未显式配置时，自动使用仓库内的 .ai-review/rules.md。"""
+    """仓库内补充规范：显式配置优先，否则用 .ai-review/rules.md。"""
     if cfg.conventions.sources:
         return cfg.conventions.sources
     if (repo_root / DEFAULT_RULES_PATH).is_file():
@@ -77,33 +97,53 @@ def _resolve_sources(repo_root: Path, cfg: Config) -> List[str]:
 
 def _load_one(repo_root: Path, uri: str, extensions: Set[str]) -> Optional[SourceDoc]:
     if uri.startswith("gitlab://"):
-        raise ValueError("当前版本仅支持本地规范文件，gitlab:// 源尚未接入")
+        raise ValueError("当前版本不支持 gitlab:// 源，请改用 aicr rules setup 配置规范仓库")
 
     path = _resolve_local(repo_root, uri)
     if not path.is_file():
         raise FileNotFoundError(uri)
+    return _make_doc(path, uri, path.name, extensions, "local")
 
+
+def _make_doc(
+    path: Path,
+    uri: str,
+    name: str,
+    extensions: Set[str],
+    origin: str,
+) -> Optional[SourceDoc]:
     text = path.read_text(encoding="utf-8", errors="replace")
     meta, body, applies_to = _split_front_matter(text)
     if applies_to and extensions and not _applies_to(applies_to, extensions):
         return None
+    return SourceDoc(
+        uri=uri,
+        name=name,
+        text=body,
+        origin=origin,
+        rule_ids=set(RULE_ID_RE.findall(text)),
+    )
 
-    return SourceDoc(uri=uri, name=path.name, text=body, rule_ids=set(RULE_ID_RE.findall(text)))
 
-
-def _build(docs: List[SourceDoc], notices: List[str]) -> ConventionSet:
+def _build(docs: List[SourceDoc], notices: List[str], standards_label: str) -> ConventionSet:
     blocks: List[str] = []
     rule_ids: Set[str] = set()
     rule_sources: Dict[str, str] = {}
     digest = hashlib.sha256()
 
     for doc in docs:
-        blocks.append(f"### 规范源: {doc.name} ({doc.uri})\n\n{doc.text.strip()}")
+        blocks.append(f"### 规范源[{doc.origin}]: {doc.name} ({doc.uri})\n\n{doc.text.strip()}")
         digest.update(doc.uri.encode("utf-8"))
         digest.update(doc.text.encode("utf-8"))
-        for rule_id in doc.rule_ids:
+        for rule_id in sorted(doc.rule_ids):
+            if rule_id in rule_sources:
+                notices.append(
+                    f"规则 id 重复，已忽略 {doc.origin}:{doc.name} 中的 {rule_id}"
+                    f"（保留 {rule_sources[rule_id]}）"
+                )
+                continue
             rule_ids.add(rule_id)
-            rule_sources[rule_id] = doc.uri
+            rule_sources[rule_id] = f"{doc.origin}:{doc.name}"
 
     return ConventionSet(
         docs=docs,
@@ -112,6 +152,7 @@ def _build(docs: List[SourceDoc], notices: List[str]) -> ConventionSet:
         rule_sources=rule_sources,
         fingerprint=digest.hexdigest()[:8],
         notices=notices,
+        standards_label=standards_label,
     )
 
 
@@ -138,6 +179,13 @@ def _resolve_local(repo_root: Path, uri: str) -> Path:
     raw = uri[len("file://"):] if uri.startswith("file://") else uri
     path = Path(raw).expanduser()
     return path if path.is_absolute() else (repo_root / path)
+
+
+def _relative(repo: Path, path: Path) -> str:
+    try:
+        return str(path.relative_to(repo))
+    except ValueError:
+        return str(path)
 
 
 def _split_front_matter(text: str) -> Tuple[Dict[str, str], str, List[str]]:
